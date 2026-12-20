@@ -1051,6 +1051,8 @@ void status_display_init(void) {
     // create animation worker task (lazy: skipped when idle timeout disabled)
     (void)status_display_ensure_anim_task();
     ESP_LOGI(TAG, "status display ready");
+    extern void oled_menu_task(void *pvParameters);
+    xTaskCreate(oled_menu_task, "oled_menu", 3072, NULL, 5, NULL);
 }
 
 bool status_display_is_ready(void) {
@@ -1122,7 +1124,133 @@ void status_display_clear(void) {
     if (!s_ready) return;
     status_display_render_lines("", "");
 }
+// ================= MENU 3 NÚT + ANIMATION + TẮT/MỞ PIN =================
+#include "esp_sleep.h"
 
+extern void handle_serial_command(const char *command);
+
+#define BTN_UP_GPIO       GPIO_NUM_3   // Nút LÊN -> chân D1
+#define BTN_DOWN_GPIO     GPIO_NUM_4   // Nút XUỐNG -> chân D2
+#define BTN_OK_GPIO       GPIO_NUM_5   // Nút CHỌN / STOP / NGUỒN -> chân D3
+#define MENU_TIMEOUT_MS   5000         // Tự quay về Animation sau 5 giây
+
+typedef struct {
+    const char *label;
+    const char *cmd;
+} oled_menu_item_t;
+
+static const oled_menu_item_t s_menu_items[] = {
+    {"Scan WiFi",    "scanap"},
+    {"Scan BLE",     "scanble"},
+    {"Deauth All",   "attack -t deauth"},
+    {"Beacon Spam",  "beaconspam -r"},
+    {"Evil Portal",  "evilportal"},
+    {"Stop All",     "stop"}
+};
+
+#define MENU_COUNT ((int)(sizeof(s_menu_items) / sizeof(s_menu_items[0])))
+static int s_menu_idx = 0;
+static bool s_menu_active = false;
+static TickType_t s_last_btn_tick = 0;
+static char s_menu_status[24] = "OK:Chay | Giu3s:Tat";
+
+static void oled_enter_deep_sleep(void) {
+    handle_serial_command("stop");
+    status_display_set_lines_hold("DANG TAT NGUON...", "Bam OK de bat lai");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    uint8_t disp_off = 0xAE;
+    status_display_send(STATUS_CMD, &disp_off, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    while (gpio_get_level(BTN_OK_GPIO) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << BTN_OK_GPIO, ESP_GPIO_WAKEUP_GPIO_LOW);
+    esp_deep_sleep_start();
+}
+
+static void oled_menu_render(void) {
+    char line1[24];
+    snprintf(line1, sizeof(line1), "[%d/%d]>%s", s_menu_idx + 1, MENU_COUNT, s_menu_items[s_menu_idx].label);
+    status_display_set_lines_hold(line1, s_menu_status);
+    s_menu_active = true;
+    s_last_btn_tick = xTaskGetTickCount();
+}
+
+static void oled_menu_exit_to_anim(void) {
+    if (s_menu_active) {
+        status_display_clear();
+        s_menu_active = false;
+    }
+}
+
+ void oled_menu_task(void *pvParameters) {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << BTN_UP_GPIO) | (1ULL << BTN_DOWN_GPIO) | (1ULL << BTN_OK_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    gpio_config(&io_conf);
+
+    while (1) {
+        if (gpio_get_level(BTN_UP_GPIO) == 0) {
+            if (s_menu_active) {
+                s_menu_idx = (s_menu_idx - 1 + MENU_COUNT) % MENU_COUNT;
+            }
+            snprintf(s_menu_status, sizeof(s_menu_status), "OK:Chay | Giu3s:Tat");
+            oled_menu_render();
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+
+        if (gpio_get_level(BTN_DOWN_GPIO) == 0) {
+            if (s_menu_active) {
+                s_menu_idx = (s_menu_idx + 1) % MENU_COUNT;
+            }
+            snprintf(s_menu_status, sizeof(s_menu_status), "OK:Chay | Giu3s:Tat");
+            oled_menu_render();
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+
+        if (gpio_get_level(BTN_OK_GPIO) == 0) {
+            int hold_ms = 0;
+            while (gpio_get_level(BTN_OK_GPIO) == 0 && hold_ms < 3000) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                hold_ms += 50;
+                if (hold_ms == 1000) {
+                    status_display_set_lines_hold("Giu them 2s: TAT", "Tha ra: DUNG (STOP)");
+                }
+            }
+
+            if (hold_ms >= 3000) {
+                oled_enter_deep_sleep();
+            } else if (hold_ms >= 1000) {
+                handle_serial_command("stop");
+                snprintf(s_menu_status, sizeof(s_menu_status), "DA DUNG (STOP)");
+                oled_menu_render();
+                vTaskDelay(pdMS_TO_TICKS(800));
+                oled_menu_exit_to_anim();
+            } else if (!s_menu_active) {
+                snprintf(s_menu_status, sizeof(s_menu_status), "OK:Chay | Giu3s:Tat");
+                oled_menu_render();
+            } else {
+                handle_serial_command(s_menu_items[s_menu_idx].cmd);
+                snprintf(s_menu_status, sizeof(s_menu_status), "RUN: %s", s_menu_items[s_menu_idx].cmd);
+                oled_menu_render();
+            }
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+
+        if (s_menu_active && (xTaskGetTickCount() - s_last_btn_tick) > pdMS_TO_TICKS(MENU_TIMEOUT_MS)) {
+            oled_menu_exit_to_anim();
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+}
 void status_display_deinit(void) {
     if (!s_ready) return;
     ESP_LOGI(TAG, "deinitializing status display");
